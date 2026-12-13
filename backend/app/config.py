@@ -1,4 +1,6 @@
 import os
+import secrets
+from datetime import timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -13,6 +15,15 @@ DEFAULT_SYSTEM_PROMPT = (
     "Do not invent facts; if you are uncertain or do not know, clearly say so."
 )
 
+PLACEHOLDER_SECRET_KEY = "replace_with_a_long_random_secret_key"
+
+
+def _resolve_secret_key() -> str:
+    raw = os.getenv("FLASK_SECRET_KEY", "").strip()
+    if not raw or raw == PLACEHOLDER_SECRET_KEY:
+        return secrets.token_hex(32)
+    return raw
+
 
 class Config:
     """Base application configuration loaded from environment variables."""
@@ -21,6 +32,14 @@ class Config:
     APP_VERSION = "0.1.0"
     DEBUG = os.getenv("FLASK_DEBUG", "false").lower() == "true"
     PORT = int(os.getenv("BACKEND_PORT", "5000"))
+
+    # Signed HttpOnly session cookie settings for private conversation ownership
+    SECRET_KEY = _resolve_secret_key()
+    SESSION_COOKIE_NAME = "llm_chatbot_session"
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
+    PERMANENT_SESSION_LIFETIME = timedelta(days=30)
 
     # Comma-separated list of allowed frontend origins (wildcard '*' disallowed)
     CORS_ORIGINS = [
@@ -50,3 +69,8 @@ class Config:
         os.getenv("GEMINI_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT).strip()
         or DEFAULT_SYSTEM_PROMPT
     )
+
+    # MongoDB Atlas persistence configuration
+    MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
+    MONGODB_DB_NAME = os.getenv("MONGODB_DB_NAME", "llm_chatbot").strip() or "llm_chatbot"
+    MONGODB_COLLECTION = os.getenv("MONGODB_COLLECTION", "conversations").strip() or "conversations"

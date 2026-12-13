@@ -6,10 +6,40 @@ const STATUS_LABELS = {
   disconnected: "Offline",
 };
 
-export function ChatHeader({ healthStatus, onRetryHealth, onNewChat, hasMessages }) {
+export function ChatHeader({
+  healthStatus,
+  onRetryHealth,
+  onNewChat,
+  hasMessages,
+  isSidebarCollapsed,
+  onOpenMobileSidebar,
+  onExpandDesktopSidebar,
+}) {
   return (
     <header className="chat-header">
       <div className="chat-header__brand">
+        <button
+          type="button"
+          className="header-sidebar-btn header-sidebar-btn--mobile"
+          onClick={onOpenMobileSidebar}
+          aria-label="Open conversation sidebar"
+          title="Conversations"
+        >
+          ☰
+        </button>
+
+        {isSidebarCollapsed && (
+          <button
+            type="button"
+            className="header-sidebar-btn header-sidebar-btn--desktop"
+            onClick={onExpandDesktopSidebar}
+            aria-label="Expand conversation sidebar"
+            title="Show sidebar"
+          >
+            ☰
+          </button>
+        )}
+
         <div className="chat-header__logo" aria-hidden="true">
           AI
         </div>

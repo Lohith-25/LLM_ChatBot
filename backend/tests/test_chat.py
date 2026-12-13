@@ -70,6 +70,9 @@ class ChatConversationMemoryTests(unittest.TestCase):
         self.assertEqual(mock_cls.call_count, 1)
 
     def test_input_and_conversation_id_validation(self) -> None:
+        # Establish session so conversation_id validation returns 400/404 rather than 401
+        self.assertEqual(self.client.post("/api/session").status_code, 200)
+
         invalid_payloads = [
             {},
             {"message": ""},
@@ -138,12 +141,13 @@ class ChatConversationMemoryTests(unittest.TestCase):
             ],
         )
 
-        # Stored history has all 4 Content objects (2 turns)
-        stored = conversation_store.get_history(conv_id)
-        self.assertIsNotNone(stored)
+        # Stored history has all 4 messages (2 turns)
+        conv_resp = self.client.get(f"/api/conversations/{conv_id}")
+        self.assertEqual(conv_resp.status_code, 200)
+        stored = conv_resp.get_json()["conversation"]["messages"]
         self.assertEqual(len(stored), 4)
         self.assertEqual(
-            [(c.role, c.parts[0].text) for c in stored],
+            [(m["role"], m["content"]) for m in stored],
             [
                 ("user", "My name is Alice."),
                 ("model", "Nice to meet you, Alice!"),
@@ -225,9 +229,11 @@ class ChatConversationMemoryTests(unittest.TestCase):
             self.assertEqual(r_fail_existing.status_code, 502)
 
             # History must still contain only the first successful turn
-            history_after_fail = conversation_store.get_history(conv_id)
+            history_after_fail = self.client.get(f"/api/conversations/{conv_id}").get_json()[
+                "conversation"
+            ]["messages"]
             self.assertEqual(
-                [(c.role, c.parts[0].text) for c in history_after_fail],
+                [(m["role"], m["content"]) for m in history_after_fail],
                 [("user", "First"), ("model", "First reply")],
             )
 
@@ -237,9 +243,11 @@ class ChatConversationMemoryTests(unittest.TestCase):
                 json={"conversation_id": conv_id, "message": "Third"},
             )
             self.assertEqual(r_recover.status_code, 200)
-            history_after_recover = conversation_store.get_history(conv_id)
+            history_after_recover = self.client.get(f"/api/conversations/{conv_id}").get_json()[
+                "conversation"
+            ]["messages"]
             self.assertEqual(
-                [(c.role, c.parts[0].text) for c in history_after_recover],
+                [(m["role"], m["content"]) for m in history_after_recover],
                 [
                     ("user", "First"),
                     ("model", "First reply"),
@@ -317,7 +325,10 @@ class ContextWindowTests(unittest.TestCase):
             ],
         )
         # Full history now has 10 stored messages (5 pairs)
-        self.assertEqual(len(conversation_store.get_history(conv_id)), 10)
+        stored_msgs = self.client.get(f"/api/conversations/{conv_id}").get_json()["conversation"][
+            "messages"
+        ]
+        self.assertEqual(len(stored_msgs), 10)
 
     def test_exactly_10_messages_sends_full_10_message_history(self) -> None:
         # After 5 turns, storage has exactly 10 messages; 6th request sends all 10 history + current
@@ -331,7 +342,10 @@ class ContextWindowTests(unittest.TestCase):
         self.assertEqual(history_sent_on_turn_6[0], ("user", "u1"))
         self.assertEqual(history_sent_on_turn_6[-1], ("model", "reply:u5"))
         self.assertEqual(captured[5][-1], ("user", "u6"))
-        self.assertEqual(len(conversation_store.get_history(conv_id)), 12)
+        stored_msgs = self.client.get(f"/api/conversations/{conv_id}").get_json()["conversation"][
+            "messages"
+        ]
+        self.assertEqual(len(stored_msgs), 12)
 
     def test_more_than_10_messages_excludes_older_and_preserves_full_storage(self) -> None:
         # 7 turns: turn 7 sees 12 stored messages -> must send only latest 10 history + current
@@ -361,11 +375,17 @@ class ContextWindowTests(unittest.TestCase):
         self.assertEqual(captured[6][-1], ("user", "u7"))
 
         # Complete history (14 messages = 7 pairs) remains preserved in storage
-        full_history = conversation_store.get_history(conv_id)
+        full_history = self.client.get(f"/api/conversations/{conv_id}").get_json()["conversation"][
+            "messages"
+        ]
         self.assertEqual(len(full_history), 14)
-        self.assertEqual((full_history[0].role, full_history[0].parts[0].text), ("user", "u1"))
-        self.assertEqual((full_history[1].role, full_history[1].parts[0].text), ("model", "reply:u1"))
-        self.assertEqual((full_history[-1].role, full_history[-1].parts[0].text), ("model", "reply:u7"))
+        self.assertEqual((full_history[0]["role"], full_history[0]["content"]), ("user", "u1"))
+        self.assertEqual(
+            (full_history[1]["role"], full_history[1]["content"]), ("model", "reply:u1")
+        )
+        self.assertEqual(
+            (full_history[-1]["role"], full_history[-1]["content"]), ("model", "reply:u7")
+        )
 
     def test_complete_user_assistant_pairs_and_window_validation(self) -> None:
         # Validate positive & even window enforcement
@@ -435,8 +455,158 @@ class ContextWindowTests(unittest.TestCase):
         self.assertEqual(len(captured_b[-1]), 11)
         self.assertTrue(all(text.replace("reply:", "").startswith("A") for _, text in captured_a[-1]))
         self.assertTrue(all(text.replace("reply:", "").startswith("B") for _, text in captured_b[-1]))
-        self.assertEqual(len(conversation_store.get_history(conv_a)), 14)
-        self.assertEqual(len(conversation_store.get_history(conv_b)), 14)
+        msgs_a = self.client.get(f"/api/conversations/{conv_a}").get_json()["conversation"][
+            "messages"
+        ]
+        msgs_b = self.client.get(f"/api/conversations/{conv_b}").get_json()["conversation"][
+            "messages"
+        ]
+        self.assertEqual(len(msgs_a), 14)
+        self.assertEqual(len(msgs_b), 14)
+
+
+class ConversationPrivacyAndDashboardApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_client_cache()
+        conversation_store.clear()
+        self.app = create_app(TestConfig)
+        self.owner_client = self.app.test_client()
+        self.other_client = self.app.test_client()
+
+    def tearDown(self) -> None:
+        conversation_store.clear()
+        clear_client_cache()
+
+    def test_unauthenticated_access_blocked_with_401(self) -> None:
+        random_id = str(uuid.uuid4())
+        self.assertEqual(self.owner_client.get("/api/conversations").status_code, 401)
+        self.assertEqual(self.owner_client.post("/api/conversations").status_code, 401)
+        self.assertEqual(self.owner_client.get(f"/api/conversations/{random_id}").status_code, 401)
+        self.assertEqual(
+            self.owner_client.patch(
+                f"/api/conversations/{random_id}", json={"title": "Renamed"}
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.owner_client.delete(f"/api/conversations/{random_id}").status_code, 401
+        )
+        self.assertEqual(
+            self.owner_client.post(
+                "/api/chat", json={"conversation_id": random_id, "message": "Hi"}
+            ).status_code,
+            401,
+        )
+
+    def test_session_cookie_flags_and_owner_isolation(self) -> None:
+        session_resp = self.owner_client.post("/api/session")
+        self.assertEqual(session_resp.status_code, 200)
+        set_cookie = session_resp.headers.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Lax", set_cookie)
+
+        mock_sdk = MagicMock()
+        mock_sdk.models.generate_content.return_value = SimpleNamespace(text="Private reply")
+        with patch("app.services.gemini_service.genai.Client", return_value=mock_sdk):
+            chat_resp = self.owner_client.post(
+                "/api/chat", json={"message": "My private banking question"}
+            )
+        self.assertEqual(chat_resp.status_code, 200)
+        conv_id = chat_resp.get_json()["conversation_id"]
+
+        # Second authenticated user cannot list, view, rename, delete, or append
+        self.assertEqual(self.other_client.post("/api/session").status_code, 200)
+        other_list = self.other_client.get("/api/conversations")
+        self.assertEqual(other_list.status_code, 200)
+        self.assertEqual(other_list.get_json()["conversations"], [])
+
+        self.assertEqual(
+            self.other_client.get(f"/api/conversations/{conv_id}").status_code, 404
+        )
+        self.assertEqual(
+            self.other_client.patch(
+                f"/api/conversations/{conv_id}", json={"title": "Hijacked"}
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.other_client.delete(f"/api/conversations/{conv_id}").status_code, 404
+        )
+        with patch("app.services.gemini_service.genai.Client", return_value=mock_sdk):
+            self.assertEqual(
+                self.other_client.post(
+                    "/api/chat", json={"conversation_id": conv_id, "message": "Leak"}
+                ).status_code,
+                404,
+            )
+
+        # Owner still sees the uncorrupted conversation
+        owner_conv = self.owner_client.get(f"/api/conversations/{conv_id}")
+        self.assertEqual(owner_conv.status_code, 200)
+        self.assertEqual(owner_conv.get_json()["conversation"]["title"], "My private banking question")
+
+    def test_conversation_crud_search_rename_delete_and_cors_credentials(self) -> None:
+        self.assertEqual(self.owner_client.post("/api/session").status_code, 200)
+
+        # Create empty conversation
+        create_resp = self.owner_client.post("/api/conversations")
+        self.assertEqual(create_resp.status_code, 201)
+        empty_id = create_resp.get_json()["conversation"]["conversation_id"]
+        self.assertEqual(create_resp.get_json()["conversation"]["title"], "New Chat")
+
+        # First chat on empty conversation auto-generates title
+        mock_sdk = MagicMock()
+        mock_sdk.models.generate_content.return_value = SimpleNamespace(text="Flask uses routes.")
+        with patch("app.services.gemini_service.genai.Client", return_value=mock_sdk):
+            chat1 = self.owner_client.post(
+                "/api/chat",
+                json={"conversation_id": empty_id, "message": "Explain Flask routing"},
+            )
+            chat2 = self.owner_client.post(
+                "/api/chat",
+                json={"message": "React hooks tutorial"},
+            )
+        self.assertEqual(chat1.status_code, 200)
+        self.assertEqual(chat1.get_json()["title"], "Explain Flask routing")
+        react_id = chat2.get_json()["conversation_id"]
+
+        # Search filtering
+        search_resp = self.owner_client.get("/api/conversations?q=react")
+        self.assertEqual(search_resp.status_code, 200)
+        items = search_resp.get_json()["conversations"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["conversation_id"], react_id)
+
+        # Rename validation and success
+        self.assertEqual(
+            self.owner_client.patch(
+                f"/api/conversations/{empty_id}", json={"title": "   "}
+            ).status_code,
+            400,
+        )
+        rename_resp = self.owner_client.patch(
+            f"/api/conversations/{empty_id}", json={"title": "Flask Routing Guide"}
+        )
+        self.assertEqual(rename_resp.status_code, 200)
+        self.assertEqual(rename_resp.get_json()["conversation"]["title"], "Flask Routing Guide")
+
+        # Delete
+        del_resp = self.owner_client.delete(f"/api/conversations/{empty_id}")
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(
+            self.owner_client.get(f"/api/conversations/{empty_id}").status_code, 404
+        )
+
+        # CORS credentials header for allowed origin only
+        cors_ok = self.owner_client.get(
+            "/api/conversations", headers={"Origin": "http://localhost:5173"}
+        )
+        self.assertEqual(
+            cors_ok.headers.get("Access-Control-Allow-Credentials"), "true"
+        )
+        self.assertEqual(
+            cors_ok.headers.get("Access-Control-Allow-Origin"), "http://localhost:5173"
+        )
 
 
 class SystemPromptTests(unittest.TestCase):

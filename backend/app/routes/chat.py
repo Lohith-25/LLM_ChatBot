@@ -2,13 +2,20 @@ import uuid
 
 from flask import Blueprint, jsonify, request
 
-from app.services.conversation_store import conversation_store
+from app.services.conversation_store import (
+    ConversationStoreError,
+    get_conversation_store,
+)
 from app.services.gemini_service import (
     GeminiConfigurationError,
     GeminiServiceError,
     GeminiTimeoutError,
     generate_gemini_response,
     resolve_context_window_size,
+)
+from app.services.session_auth import (
+    get_authenticated_owner_id,
+    get_or_create_owner_id,
 )
 
 chat_bp = Blueprint("chat", __name__)
@@ -34,11 +41,16 @@ def chat():
     except GeminiConfigurationError as exc:
         return jsonify({"error": str(exc)}), 503
 
+    store = get_conversation_store()
     raw_conversation_id = payload.get("conversation_id")
     conversation_id = None
     history = []
 
     if raw_conversation_id is not None:
+        owner_id = get_authenticated_owner_id()
+        if owner_id is None:
+            return jsonify({"error": "Authentication session required."}), 401
+
         if not isinstance(raw_conversation_id, str) or not raw_conversation_id.strip():
             return (
                 jsonify({"error": "Field 'conversation_id' must be a valid UUID string."}),
@@ -52,9 +64,15 @@ def chat():
                 400,
             )
 
-        history = conversation_store.get_windowed_history(conversation_id, window_size)
+        try:
+            history = store.get_windowed_history(conversation_id, owner_id, window_size)
+        except ConversationStoreError as exc:
+            return jsonify({"error": str(exc)}), 503
+
         if history is None:
             return jsonify({"error": "Conversation not found."}), 404
+    else:
+        owner_id = get_or_create_owner_id()
 
     try:
         reply = generate_gemini_response(
@@ -69,9 +87,23 @@ def chat():
     except GeminiServiceError as exc:
         return jsonify({"error": str(exc)}), 502
 
-    if conversation_id is None:
-        conversation_id = conversation_store.create_with_turn(cleaned_message, reply)
-    else:
-        conversation_store.append_turn(conversation_id, cleaned_message, reply)
+    try:
+        if conversation_id is None:
+            summary = store.create_with_turn(owner_id, cleaned_message, reply)
+        else:
+            summary = store.append_turn(conversation_id, owner_id, cleaned_message, reply)
+            if summary is None:
+                return jsonify({"error": "Conversation not found."}), 404
+    except ConversationStoreError as exc:
+        return jsonify({"error": str(exc)}), 503
 
-    return jsonify({"conversation_id": conversation_id, "response": reply}), 200
+    return (
+        jsonify(
+            {
+                "conversation_id": summary["conversation_id"],
+                "title": summary["title"],
+                "response": reply,
+            }
+        ),
+        200,
+    )

@@ -18,6 +18,7 @@ def create_app(config_class: type[Config] = Config) -> Flask:
     cors.init_app(
         app,
         resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}},
+        supports_credentials=True,
     )
 
     register_blueprints(app)

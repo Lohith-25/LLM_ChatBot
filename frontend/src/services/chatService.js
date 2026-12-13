@@ -34,6 +34,7 @@ export async function sendChatMessage({ message, conversationId = null, signal }
   try {
     response = await fetch(`${APP_CONFIG.apiBaseUrl}/api/chat`, {
       method: "POST",
+      credentials: "include",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
